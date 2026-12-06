@@ -7,6 +7,7 @@ import gc
 import itertools
 import os
 import sqlite3
+import tempfile
 from typing import MutableMapping
 from unittest.mock import MagicMock, patch
 
@@ -887,6 +888,58 @@ async def test_transaction_rollback_low_level(database_url):
             query = notes.select()
             results = await database.fetch_all(query=query)
             assert len(results) == 0
+
+
+@pytest.mark.parametrize("database_url", DATABASE_URLS)
+@async_adapter
+async def test_failed_commit_leaves_transaction_rollbackable(database_url):
+    """
+    Ensure that a commit which fails leaves the transaction on the stack so
+    the caller can roll it back, and that a successful commit still removes it.
+    """
+    parsed = DatabaseURL(database_url)
+    if parsed.dialect != "sqlite":
+        pytest.skip("SQLite raises deferred foreign-key violations at COMMIT")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        url = str(parsed.replace(database=os.path.join(tmp, "commit_fail.db")))
+        async with Database(url) as database:
+            connection = database.connection()
+            async with connection:
+                await connection.execute("PRAGMA foreign_keys = ON")
+                await connection.execute(
+                    "CREATE TABLE commit_fail_parent (id INTEGER PRIMARY KEY)"
+                )
+                await connection.execute(
+                    "CREATE TABLE commit_fail_child ("
+                    "id INTEGER PRIMARY KEY, "
+                    "parent_id INTEGER REFERENCES commit_fail_parent(id) "
+                    "DEFERRABLE INITIALLY DEFERRED)"
+                )
+
+                transaction = await connection.transaction()
+                await connection.execute(
+                    "INSERT INTO commit_fail_child (parent_id) VALUES (1)"
+                )
+                with pytest.raises(sqlite3.IntegrityError):
+                    await transaction.commit()
+
+                assert connection._transaction_stack[-1] is transaction
+                await transaction.rollback()
+                assert connection._transaction_stack == []
+                assert (
+                    await connection.fetch_one("SELECT id FROM commit_fail_child")
+                    is None
+                )
+
+                transaction = await connection.transaction()
+                await connection.execute(
+                    "INSERT INTO commit_fail_parent (id) VALUES (1)"
+                )
+                await transaction.commit()
+                assert connection._transaction_stack == []
+                parent = await connection.fetch_one("SELECT id FROM commit_fail_parent")
+                assert parent["id"] == 1
 
 
 @pytest.mark.parametrize("database_url", DATABASE_URLS)
